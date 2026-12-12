@@ -485,10 +485,10 @@ docker exec minecraft rcon-cli save-on
 
 With `VERSION: LATEST`, the container checks for the newest Paper build on every start and downloads it if one is available. Plugins listed in `MODRINTH_PROJECTS` are updated at the same time.
 
-A root cron job restarts the container nightly at 4:00 AM, one hour after the backup:
+A root cron job restarts the container nightly at 4:00 AM, one hour after the backup, if the container is currently running:
 
 ```text
-0 4 * * * docker restart -t 60 minecraft
+0 4 * * * [ "$(docker inspect -f '{{.State.Running}}' minecraft)" = "true" ] && docker restart -t 60 minecraft
 ```
 
 The `-t 60` gives the server 60 seconds to save and shut down cleanly.
