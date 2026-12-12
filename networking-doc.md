@@ -23,10 +23,10 @@ The basic network architecture is:
                    |    HP ProDesk
                    |        |
                    |        +-- Ubuntu
-                   |        +-- Minecraft
-                   |        +-- Jellyfin
+                   |        +-- Docker / CasaOS
+                   |        |     +-- Minecraft (Paper)
+                   |        |     +-- Jellyfin
                    |        +-- NAS
-                   |        +-- BlueMap
                    |
                    +-- PCs
                    +-- Roku
@@ -91,14 +91,17 @@ is used to access Jellyfin.
 
 Other services include:
 
-| Service                  | Protocol |  Port |
-| ------------------------ | -------- | ----: |
-| SSH                      | TCP      |    22 |
-| Minecraft Java           | TCP      | 25565 |
-| Minecraft Bedrock/Geyser | UDP      | 19132 |
-| Jellyfin                 | TCP      |  8097 |
+| Service        | Protocol |  Port | Status                                  |
+| -------------- | -------- | ----: | --------------------------------------- |
+| SSH            | TCP      |    22 | Active (LAN only)                       |
+| Minecraft Java | TCP      | 25565 | Active (container, Internet-facing)     |
+| Jellyfin       | TCP      |  8097 | Active (container, LAN only)            |
+| Minecraft Bedrock/Geyser | UDP | 19132 | Not in use (Geyser removed)     |
+| BlueMap        | TCP      |  8100 | Not in use (BlueMap removed)            |
 
 Because the server's local IP does not change, router port-forwarding rules can continue pointing to the correct machine.
+
+Moving Minecraft into a Docker container did not require any router changes, since the server's IP and the published port stayed the same.
 
 ---
 
@@ -106,7 +109,7 @@ Because the server's local IP does not change, router port-forwarding rules can 
 
 The home router provides DHCP services for the local network.
 
-The server receives its reserved IP address from the router.
+The server's IPv4 configuration is currently manually configured.
 
 Other devices, such as:
 
@@ -117,16 +120,6 @@ Other devices, such as:
 * other clients
 
 can receive addresses dynamically.
-
-The network therefore uses a combination of:
-
-```text
-DHCP
-+
-DHCP reservations
-```
-
-rather than manually configuring every device.
 
 ---
 
@@ -187,6 +180,8 @@ DNS is also useful for the Minecraft server because a domain name can be used in
 
 # 8. Minecraft Local Networking
 
+The Minecraft server runs as a Docker container (`itzg/minecraft-server`) managed through CasaOS. Docker publishes the container's port 25565 on the server's network interface, so it is reachable at the server's local IP.
+
 Minecraft Java clients on the local network connect directly to the server's local IP.
 
 Example:
@@ -210,7 +205,10 @@ Minecraft Client
 Home Router / LAN
       |
       v
-HP ProDesk
+HP ProDesk (<SERVER_IP>:25565)
+      |
+      v
+Docker (minecraft container)
       |
       v
 Paper Minecraft Server
@@ -237,21 +235,22 @@ Public IP
    | TCP 25565
    v
 <SERVER_IP>:25565
+   |
+   v
+Docker (minecraft container)
 ```
 
 The server therefore acts as the destination for incoming Minecraft connections.
 
-The server was successfully tested from an external network.
+The server was successfully tested from an external network, and the forwarding continued to work after the move to a container without any router changes.
 
 ---
 
-# 10. Bedrock Networking
+# 10. Bedrock Networking (Currently Disabled)
 
-Bedrock compatibility was added through Geyser and Floodgate.
+Bedrock compatibility was previously provided through Geyser and Floodgate. Those plugins were removed when the server was moved to a container, so Bedrock clients currently cannot connect.
 
-The Java server itself continues to run Paper.
-
-The connection architecture is:
+The previous connection architecture was:
 
 ```text
 Bedrock Client
@@ -273,17 +272,27 @@ Paper
 Minecraft World
 ```
 
-The Bedrock port is:
+The Bedrock port was:
 
 ```text
 19132/UDP
 ```
 
-A separate router forwarding rule is required because Java and Bedrock use different network ports/protocols.
+Java and Bedrock use different ports and protocols, so Bedrock needs its own router forwarding rule.
+
+To re-enable Bedrock later:
+
+1. Install the Geyser and Floodgate plugins.
+2. Publish `19132:19132/udp` in the container's compose file.
+3. Forward UDP 19132 on the router to `<SERVER_IP>`.
+
+Until then, any existing UDP 19132 forwarding rule on the router is unused and can be removed to avoid exposing an unnecessary port.
 
 ---
 
-# 11. Geyser and Floodgate
+# 11. Geyser and Floodgate (Reference)
+
+These are not currently installed. They are kept here as reference for re-enabling Bedrock crossplay.
 
 ### Geyser
 
@@ -328,23 +337,36 @@ For external connectivity problems, check in this order:
 
 1. Server is powered on.
 2. Server has the expected LAN IP.
-3. Minecraft is running.
-4. Minecraft is listening on the expected port.
-5. Router port forwarding is configured correctly.
-6. Router changes have been applied.
-7. Test from outside the LAN.
+3. The Minecraft container is running (`docker ps`).
+4. Minecraft finished starting (`docker logs minecraft` shows `Done`).
+5. The port is published and listening on the host.
+6. Router port forwarding is configured correctly.
+7. Router changes have been applied.
+8. Test from outside the LAN.
 
-Useful Linux command:
+Useful Linux commands:
 
 ```bash
-sudo ss -tulpn
+docker ps
 ```
 
-This can show whether the server is listening for connections.
+```bash
+docker logs -f minecraft
+```
+
+```bash
+sudo ss -tulpn | grep 25565
+```
+
+These show whether the container is running and whether the server is listening for connections.
+
+### Port already in use
+
+If the container fails to start with a port bind error, an old non-container Minecraft server (started with the old `start.sh`) may still be running and holding port 25565. Stop it first (`ps aux | grep paper` can help find it).
 
 ---
 
-# 13. Dynamic Public IP
+# 13. Dynamic Public IP and DDNS
 
 The server's local IP is static, but the public IP provided by the ISP may change.
 
@@ -356,7 +378,7 @@ This creates a problem if friends connect using the numeric public IP:
 
 If the ISP changes the public IP, the address shared with friends may stop working.
 
-A Dynamic DNS service can solve this.
+A Dynamic DNS (DDNS) service solves this, and DDNS has been configured for this network.
 
 Conceptually:
 
@@ -376,13 +398,9 @@ Home Router
 <SERVER_IP>:25565
 ```
 
-Potential DDNS providers include:
+DuckDNS is used as the DDNS service
 
-* DuckDNS
-* No-IP
-* Cloudflare with an appropriate DNS update mechanism
-
-A DDNS configuration is a planned improvement.
+Players should connect using the DuckDNS hostname rather than the numeric public IP.
 
 ---
 
@@ -468,35 +486,14 @@ Keeping it LAN-only reduces unnecessary exposure.
 
 ---
 
-# 16. BlueMap Networking
+# 16. BlueMap Networking (Currently Disabled)
 
-BlueMap provides a web interface for the Minecraft world.
+BlueMap previously provided a web interface for the Minecraft world on `8100/TCP`. It was removed when the server was moved to a container and is not currently in use.
 
-The default web server port is:
-
-```text
-8100/TCP
-```
-
-Local access:
+If BlueMap is re-added, publish port 8100 in the container's compose file. It was LAN-only:
 
 ```text
 http://<SERVER_IP>:8100
-```
-
-The architecture is:
-
-```text
-Browser
-   |
-   v
-LAN
-   |
-   v
-<SERVER_IP>:8100
-   |
-   v
-BlueMap
 ```
 
 ---
@@ -518,7 +515,7 @@ Home LAN
 HP ProDesk
      |
      v
-/mnt/storage
+/mnt/storage/Shared
 ```
 
 The NAS is intended for local network use.
@@ -566,10 +563,12 @@ Example:
 ```text
 22/TCP      SSH
 25565/TCP   Minecraft Java
-19132/UDP   Minecraft Bedrock
-8096/TCP    Jellyfin
-8100/TCP    BlueMap
+8097/TCP    Jellyfin
 ```
+
+Ports for Bedrock (`19132/UDP`) and BlueMap (`8100/TCP`) are only needed if those plugins are re-added.
+
+Note: Docker publishes container ports by modifying iptables directly, so published ports can be reachable even if UFW does not list them. Control exposure by choosing which ports are published in the compose files and which are forwarded on the router.
 
 However, not all of these ports necessarily need to be exposed to the Internet.
 
@@ -586,10 +585,11 @@ CasaOS
 Internet-facing services
 ------------------------
 Minecraft Java
-Minecraft Bedrock
 ```
 
 CasaOS in particular should generally remain inaccessible from the public Internet unless a secure remote-access method is deliberately configured.
+
+The Minecraft container's RCON port (25575) is not published. Console commands are run from inside the container with `docker exec minecraft rcon-cli`.
 
 ---
 
@@ -622,8 +622,9 @@ Current Minecraft forwarding:
 
 ```text
 TCP 25565 -> <SERVER_IP>:25565
-UDP 19132 -> <SERVER_IP>:19132
 ```
+
+The UDP 19132 rule for Bedrock is not needed while Geyser is removed.
 
 ---
 
@@ -665,6 +666,12 @@ ping google.com
 sudo ss -tulpn
 ```
 
+### Check running containers
+
+```bash
+docker ps
+```
+
 ### Check firewall
 
 ```bash
@@ -691,10 +698,11 @@ Is the application running?
 systemctl status <service>
 ```
 
-or:
+or, for containers:
 
 ```bash
 docker ps
+docker logs <container>
 ```
 
 ### Step 2 — Verify the port
@@ -743,13 +751,15 @@ The server is an Internet-connected system and should be treated as an exposed n
 Important principles:
 
 * Do not expose unnecessary ports.
+* Remove router forwarding rules for services that are no longer in use (for example, UDP 19132 while Geyser is removed).
 * Keep Ubuntu updated.
-* Keep Paper and plugins updated.
+* Keep Paper and plugins updated (the Minecraft container updates both on its nightly restart).
 * Use strong authentication.
 * Do not use unrestricted guest access for sensitive storage.
 * Keep backups of important data.
 * Do not expose CasaOS unnecessarily.
 * Do not expose SSH unnecessarily.
+* Do not publish the Minecraft container's RCON port.
 * Use a whitelist for the Minecraft server when appropriate.
 * Never commit network credentials or secrets to Git.
 
@@ -766,6 +776,7 @@ Potential future improvements include:
 * [ ] Add a managed switch for additional networking practice
 * [ ] Document the complete IP addressing scheme
 * [ ] Monitor bandwidth and network utilization
+* [ ] Remove unused router forwarding (UDP 19132) or re-enable Bedrock
 
 ---
 
@@ -776,6 +787,7 @@ Potential future improvements include:
                         |
                         |
                  Public IP Address
+                  (DDNS hostname)
                         |
                         v
                 +---------------+
@@ -789,19 +801,15 @@ Potential future improvements include:
           Client Devices    HP ProDesk
                               |
                               v
-                           Ubuntu
+                      Ubuntu + Docker/CasaOS
                               |
           +-------------------+-------------------+
           |                   |                   |
           v                   v                   v
-      Minecraft            Jellyfin             NAS
-          |
-      +---+---+
-      |       |
-     Java   Geyser
-             |
-          Bedrock
-
+  Minecraft container     Jellyfin               NAS
+  (Paper + WorldEdit)    (container)            (SMB)
+     TCP 25565            TCP 8097              LAN only
+   (Internet-facing)      (LAN only)
 ```
 
-The current design uses the home router as the central networking device, a DHCP reservation to provide the server with a predictable LAN address, and selective port forwarding for Internet-facing services.
+The current design uses the home router as the central networking device, a DHCP reservation to provide the server with a predictable LAN address, and selective port forwarding for the one Internet-facing service (Minecraft Java on TCP 25565).
