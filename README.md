@@ -25,11 +25,17 @@ A small home lab built from repurposed hardware. The primary server provides Min
 
 Currently hosted services:
 
-* Minecraft Java Edition server
-* Minecraft Bedrock crossplay
+* Minecraft Java Edition server (Paper, running in a Docker container)
 * Network file sharing / NAS
 * Jellyfin media server
 * CasaOS management dashboard
+* AdGuard Home
+
+Currently disabled (plugins removed, can be re-added later):
+
+* Minecraft Bedrock crossplay (Geyser / Floodgate)
+* BlueMap web map
+* Multi-version client support (ViaVersion / ViaBackwards)
 
 ---
 
@@ -51,7 +57,9 @@ HDD
     │   ├── Movies
     │   ├── Shows
     │   └── Music
+    ├── Shared          (SMB network share)
     └── Minecraft
+        └── data        (mounted into the Minecraft container as /data)
 ```
 
 The separation between the system drive and data drive allows the operating system to be reinstalled without unnecessarily affecting the media and Minecraft data.
@@ -76,18 +84,6 @@ The storage drive is intended for:
 The server's SSD is reserved primarily for Ubuntu and system files.
 
 ## Storage Troubleshooting
-
-During setup, there were several mount-related issues involving:
-
-```text
-/run/media/<username>/storage
-```
-
-and:
-
-```text
-/mnt/storage
-```
 
 The final configuration uses:
 
@@ -141,7 +137,7 @@ Windows PC
 Ubuntu Server
     |
     v
-/mnt/storage
+/mnt/storage/Shared
 ```
 
 The NAS is primarily intended for:
@@ -170,7 +166,7 @@ SSH is used for:
 * Installing software
 * Managing services
 * Editing configuration files
-* Updating Minecraft
+* Managing the Minecraft container
 * Troubleshooting
 * General Linux administration
 
@@ -198,42 +194,169 @@ After changing Docker's storage configuration, Docker needed to be restarted bef
 
 # 6. Minecraft Server
 
-The server hosts a Minecraft Java Edition server using Paper.
+The server hosts a Minecraft Java Edition server using Paper, running as a Docker container on CasaOS.
+
+The container uses the `itzg/minecraft-server` image, which is configured through environment variables in a compose file.
 
 ### Server software
 
-* Paper
-* Geyser
-* Floodgate
-* ViaVersion
-* ViaBackwards
-* BlueMap
+* Paper (latest version, updated automatically; see Section 11)
+* WorldEdit (installed through the container, see "Plugins" below)
 
-The Minecraft server runs on the Ubuntu server and is accessible from both the local network and the Internet.
+The Minecraft server is accessible from both the local network and the Internet.
 
-## Java Server
+## Container Configuration
 
-The Minecraft server uses Paper rather than the standard vanilla server.
+The container was installed in CasaOS using "Install a customized app" and a compose file.
 
-Paper provides:
+Current configuration:
 
-* Better server performance
-* Plugin support
-* Additional configuration options
-
-The server is started using a shell script rather than automatically starting at boot.
-
-Example:
-
-```bash
-./start.sh
+```yaml
+services:
+  minecraft:
+    image: itzg/minecraft-server:latest
+    container_name: minecraft
+    restart: unless-stopped
+    stdin_open: true
+    tty: true
+    ports:
+      - "25565:25565"        # Java
+      # - "19132:19132/udp"  # Bedrock/Geyser (only needed if Geyser is re-added)
+      # - "8100:8100"        # BlueMap (only needed if BlueMap is re-added)
+    environment:
+      EULA: "TRUE"
+      TYPE: "PAPER"
+      VERSION: "LATEST"
+      MEMORY: "4G"
+      TZ: "America/New_York"
+      MODRINTH_PROJECTS: "worldedit"
+    volumes:
+      - /mnt/storage/Minecraft/data:/data
 ```
 
-The server can be shut down cleanly using:
+Key points:
+
+| Setting                  | Purpose                                                              |
+| ------------------------ | -------------------------------------------------------------------- |
+| `TYPE: PAPER`            | Runs Paper instead of vanilla                                        |
+| `VERSION: LATEST`        | Checks for the newest Paper build every time the container starts    |
+| `MEMORY: 4G`             | Java heap size for the server                                        |
+| `MODRINTH_PROJECTS`      | Plugins the container downloads and keeps updated on each start      |
+| `restart: unless-stopped`| The server starts automatically at boot; no manual start script      |
+| Volume mount             | Host `/mnt/storage/Minecraft/data` appears as `/data` in the container |
+
+All Minecraft files (world folders, `server.properties`, `plugins/`, `ops.json`, `whitelist.json`) live in:
 
 ```text
-stop
+/mnt/storage/Minecraft/data
 ```
+
+The container runs as UID 1000, so files in this folder must be owned by UID 1000:
+
+```bash
+sudo chown -R 1000:1000 /mnt/storage/Minecraft/data
+```
+
+Because the image can overwrite `server.properties` on restart, server settings should be changed through environment variables in the compose file where possible.
+
+## Managing the Server
+
+The old `start.sh` script is no longer used. The container starts automatically.
+
+Useful commands:
+
+```bash
+docker logs -f minecraft        # View live logs
+docker stop minecraft           # Stop (saves the world cleanly)
+docker start minecraft          # Start
+docker restart -t 60 minecraft  # Restart, allowing 60 seconds to save
+```
+
+### Operator / console access
+
+Run console commands with `rcon-cli`:
+
+```bash
+docker exec -i minecraft rcon-cli
+```
+
+Then type commands such as:
+
+```text
+op <MinecraftUsername>
+```
+
+Or run a single command directly:
+
+```bash
+docker exec minecraft rcon-cli op <MinecraftUsername>
+```
+
+Alternatively, attach to the console with `docker attach minecraft`. Detach with `Ctrl+P` then `Ctrl+Q`. Do not use `Ctrl+C`, since it can stop the container. `rcon-cli` is the safer option.
+
+To make operator status persistent across container rebuilds, an `OPS` environment variable can be added to the compose file.
+
+## Plugins
+
+Paper plugins can be managed in two ways:
+
+1. **Through the container (preferred).** Add the plugin's Modrinth project name to `MODRINTH_PROJECTS` (comma-separated, for example `"worldedit,worldguard"`). On each start, the container downloads the version that matches the current Minecraft version. Not every plugin is published on Modrinth.
+2. **Manually.** Place the plugin jar in `/mnt/storage/Minecraft/data/plugins/`, fix ownership with `chown`, and restart the container. Manually installed plugins must be updated by hand.
+
+Currently installed:
+
+* WorldEdit (via `MODRINTH_PROJECTS`)
+
+Verify plugins loaded by checking `docker logs minecraft`.
+
+## Migration from the Manual Paper Install
+
+The Minecraft server was originally a manual Paper install started with `./start.sh`, along with Geyser, Floodgate, ViaVersion, ViaBackwards, and BlueMap. Because of ongoing problems with that install and the goal of running everything as containers, it was migrated to the `itzg/minecraft-server` container.
+
+Migration and world restore procedure:
+
+1. Stop the old server cleanly with `stop` and make sure `start.sh` is no longer running (so port 25565 is free). Take a fresh backup first.
+2. Create and start the container. On its first start with an empty data folder, it generates a **new** world.
+3. Stop the container:
+
+   ```bash
+   docker stop minecraft
+   ```
+
+4. Move the generated world aside rather than deleting it:
+
+   ```bash
+   cd /mnt/storage/Minecraft/data
+   mkdir -p ../new-world-trash
+   mv world world_nether world_the_end ../new-world-trash/
+   ```
+
+5. Copy the old `world`, `world_nether`, and `world_the_end` folders into `/mnt/storage/Minecraft/data/` (use `cp`, not `mv`, so the original backup is untouched).
+6. Fix ownership:
+
+   ```bash
+   sudo chown -R 1000:1000 /mnt/storage/Minecraft/data
+   ```
+
+7. Verify `level-name` matches the world folder name:
+
+   ```bash
+   grep level-name /mnt/storage/Minecraft/data/server.properties
+   ```
+
+8. Start the container and watch the logs:
+
+   ```bash
+   docker start minecraft
+   docker logs -f minecraft
+   ```
+
+Notes:
+
+* Because the old server was also Paper, `world_nether` and `world_the_end` could be copied as-is. A migration from Paper to vanilla would require merging them into the main world folder.
+* Loading an older world on a newer version upgrades it permanently. It cannot be downgraded, so keep an untouched backup.
+* `whitelist.json` and `ops.json` do not come over automatically and must be copied separately if needed.
+* If the server loads a brand-new world, the world files are in the wrong place or `level-name` does not match.
 
 ---
 
@@ -251,9 +374,12 @@ Internet
    v
 Router
    |
-   | Port forwarding
+   | Port forwarding (TCP 25565)
    v
 HP ProDesk
+   |
+   v
+Docker (minecraft container)
    |
    v
 Paper Minecraft Server
@@ -265,126 +391,63 @@ The standard Java Minecraft port is:
 25565 TCP
 ```
 
-The router forwards this port to the server's local IP.
+The router forwards this port to the server's local IP, and Docker publishes it to the container.
+
+Migrating to a container did not require any router changes, because the server's IP address and the port stayed the same.
 
 The server was tested successfully from outside the local network.
 
----
-
-# 8. Bedrock Crossplay
-
-Bedrock compatibility was added using:
-
-* Geyser
-* Floodgate
-
-Geyser translates Bedrock network traffic so Bedrock players can connect to the Java server.
-
-Floodgate allows Bedrock players to authenticate without requiring a Java Edition account.
-
-Bedrock traffic uses:
-
-```text
-19132 UDP
-```
-
-The router forwards UDP port 19132 to the server.
-
-The result is:
-
-```text
-Java Edition ────────┐
-                     │
-                     v
-                 Paper Server
-                     ^
-                     │
-Bedrock ──> Geyser ──┘
-```
-
-## Bedrock Chat
-
-Bedrock players initially had problems sending chat messages.
-
-The issue was resolved by changing:
-
-```text
-enforce-secure-profile=true
-```
-
-to:
-
-```text
-enforce-secure-profile=false
-```
-
-in `server.properties`.
+Dynamic DNS is configured so players can connect with a hostname instead of a numeric public IP. See `networking-doc.md` for details.
 
 ---
 
-# 9. Multiple Minecraft Versions
+# 8. Bedrock Crossplay (Currently Disabled)
 
-ViaVersion and ViaBackwards were added to allow clients using different Java versions to connect to the server.
+Bedrock compatibility was previously provided by Geyser and Floodgate:
 
-Current compatibility stack:
+* **Geyser** translates Bedrock network traffic so Bedrock players can connect to the Java server.
+* **Floodgate** lets Bedrock players authenticate without a Java Edition account.
 
-```text
-Java clients
-     |
-     v
-ViaVersion / ViaBackwards
-     |
-     v
-Paper
-     ^
-     |
-Geyser / Floodgate
-     ^
-     |
-Bedrock clients
-```
+Bedrock traffic used `19132 UDP`.
 
-This allows the server to accommodate different Java client versions without requiring every player to use exactly the same version.
+These plugins were removed during the container migration and are not currently installed, so Bedrock players cannot connect.
+
+To re-enable Bedrock crossplay later:
+
+1. Add the Geyser and Floodgate plugins (through `MODRINTH_PROJECTS` or the `plugins/` folder).
+2. Uncomment/add the `19132:19132/udp` port mapping in the compose file.
+3. Make sure the router forwards `UDP 19132` to the server.
+4. Set `enforce-secure-profile=false` (Bedrock players could not send chat messages until this was changed from `true`). Because the container image can overwrite `server.properties`, set it as an environment variable (`ENFORCE_SECURE_PROFILE: "false"`) rather than editing the file directly.
+5. Note that Floodgate usernames get a prefix (such as `.Name`), which matters for commands like `op` and the whitelist.
 
 ---
 
-# 10. BlueMap
+# 9. Multiple Minecraft Versions (Currently Disabled)
 
-BlueMap was installed as a Paper plugin to provide an interactive web-based 3D map of the Minecraft world.
+ViaVersion and ViaBackwards were previously used so clients on different Java versions could connect.
 
-The BlueMap web interface normally runs on:
-
-```text
-8100
-```
-
-Local access:
-
-```text
-http://<SERVER_IP>:8100
-```
-
-BlueMap provides:
-
-* 3D world visualization
-* Zooming and panning
-* World exploration
-* Player/world information
-
-It provides a useful way to explore the Minecraft world without opening Minecraft.
+They were removed during the container migration. The server now runs the latest Paper version, so players need a matching Java client version. These plugins can be re-added later the same way as any other plugin (see "Plugins" in Section 6).
 
 ---
 
-# 11. Minecraft Backups
+# 10. BlueMap (Currently Disabled)
+
+BlueMap previously provided an interactive web-based 3D map of the Minecraft world on port `8100`.
+
+It was removed during the container migration. To re-enable it, add the BlueMap plugin and publish port `8100` in the compose file.
+
+---
+
+# 11. Minecraft Backups and Updates
+
+## Backups
 
 The Minecraft world should be backed up regularly.
 
-Important directories include:
+Important directories (now under `/mnt/storage/Minecraft/data`):
 
 ```text
 world/
-world_nether/
-world_the_end/
 plugins/
 ```
 
@@ -395,11 +458,54 @@ A backup should be performed before major changes such as:
 * Minecraft version changes
 * Major configuration changes
 
-Created new backup folder in:
+A backup folder exists in `/mnt/storage/`. A backup of the Minecraft world is created every day at 3:00 AM, and backups older than 7 days are automatically deleted.
 
-/mnt/storage/
+After the migration to Docker, the backup script's source path was updated from the old install's `world` folder to:
 
-A backup of the Minecraft world is created every day at 3:00 AM and backup older than 7 days old are automatically deleted.
+```text
+/mnt/storage/Minecraft/data
+```
+
+The backup should be verified periodically:
+
+* Check that the newest backup's date and size look current.
+* List the contents with `tar -tzf <backup>.tar.gz | head` and confirm it includes the world folders from `data/`.
+* Compare the backed-up `level.dat` against the live one in `data/world/`.
+
+Recommended practice for backing up a running server is to flush the world to disk first:
+
+```bash
+docker exec minecraft rcon-cli save-off
+docker exec minecraft rcon-cli save-all flush
+# ...run the backup here...
+docker exec minecraft rcon-cli save-on
+```
+
+## Automatic Updates
+
+With `VERSION: LATEST`, the container checks for the newest Paper build on every start and downloads it if one is available. Plugins listed in `MODRINTH_PROJECTS` are updated at the same time.
+
+A root cron job restarts the container nightly at 4:00 AM, one hour after the backup:
+
+```text
+0 4 * * * docker restart -t 60 minecraft
+```
+
+The `-t 60` gives the server 60 seconds to save and shut down cleanly.
+
+Caveats:
+
+* Upgrading the world to a newer version is one-way, so the 3:00 AM backup is the safety net.
+* Plugins can lag behind a brand-new Minecraft release and may fail to load until they are updated.
+* If this becomes a problem, pin `VERSION` to a specific release and update it manually.
+
+The `itzg/minecraft-server` image itself (Java and startup scripts) is not updated by the restart. Update it occasionally with:
+
+```bash
+docker pull itzg/minecraft-server:latest
+```
+
+and then recreate the container (for example, through CasaOS). The world and plugins are on the bind mount, so nothing is lost.
 
 ---
 
@@ -580,29 +686,27 @@ The current home lab can be summarized as:
                        Home Router
                        /          \
                       /            \
-             Minecraft ports      LAN
-                    |               |
-                    v               v
-             HP ProDesk Server  Local Devices
+             Minecraft port       LAN
+              (TCP 25565)           |
+                    |               v
+                    v          Local Devices
+             HP ProDesk Server
+                    |
+                 Docker / CasaOS
                     |
           +---------+---------+
           |         |         |
           v         v         v
-       Paper     Jellyfin    NAS
-          |
-     +----+----+
-     |         |
-   Java     Geyser
-              |
-          Bedrock
-
+     Minecraft   Jellyfin    NAS
+     (Paper +                (SMB)
+     WorldEdit)
 ```
 
 ---
 
 # 17. Current Server Goals
 
-The server is intended to eventually provide:
+Completed:
 
 * [x] Ubuntu server
 * [x] SSH administration
@@ -613,20 +717,31 @@ The server is intended to eventually provide:
 * [x] Docker
 * [x] Minecraft Java server
 * [x] Internet-accessible Minecraft server
-* [x] Bedrock crossplay
-* [x] Java version compatibility
 * [x] Jellyfin
 * [x] DVD media workflow
-* [x] BlueMap
+* [x] Minecraft migrated to a Docker container
+* [x] Automatic Minecraft/Paper updates (nightly restart)
+* [x] Minecraft plugin management through the container (WorldEdit)
+* [x] Minecraft backups updated for the container
+
+Previously completed but currently disabled (plugins removed):
+
+* [ ] Bedrock crossplay (Geyser / Floodgate)
+* [ ] Java version compatibility (ViaVersion / ViaBackwards)
+* [ ] BlueMap
 
 Future improvements:
 
 * [ ] Better remote access
 * [ ] Monitoring
 * [ ] UPS
-* [ ] Automated updates
+* [ ] Automated OS and container image updates
 * [ ] Improved Jellyfin transcoding
 * [ ] Additional Docker services
+* [ ] Re-add Bedrock crossplay, multi-version support, and BlueMap if needed
+* [ ] Verify or move to `itzg/mc-backup` for container-native Minecraft backups
+* [ ] Configure Nginx Proxy Manager
+* [ ] Configure WireGuard for VPN
 
 ---
 
@@ -648,6 +763,8 @@ can appear inside a container as:
 /media
 ```
 
+The same applies to Minecraft: the host's `/mnt/storage/Minecraft/data` is `/data` inside the container. Scripts that run on the host (such as backups) must use the host path.
+
 ### Static local IPs are important for servers
 
 Port forwarding and other services depend on the server keeping the same LAN address.
@@ -661,6 +778,10 @@ Always back up important data before:
 * Minecraft updates
 * plugin updates
 * storage changes
+
+### Check scheduled jobs after moving a service
+
+After the Minecraft server moved into a container, the nightly backup kept running and looked healthy, but it was still pointed at the old world folder. A backup that runs successfully is not necessarily backing up the right data. Verify paths, dates, and contents after any migration.
 
 ### Logs are extremely useful
 
@@ -680,9 +801,10 @@ Current/future security measures include:
 * Minecraft whitelist
 * Limited port forwarding
 * Strong passwords
-* Regular updates
+* Regular updates (Minecraft and plugins update automatically with the nightly restart)
 * Minecraft backups
 * Avoiding unnecessary exposed services
+* Not publishing the container's RCON port (25575); `rcon-cli` is used from inside the container
 
 ---
 
